@@ -1,0 +1,207 @@
+name: 'Checkout and prepare branch'
+description: >-
+  Check out the repo, derive a per-issue branch name, and create it from the
+  base ref. Outputs `branch`, `issue_number`, and `base_ref` for downstream
+  steps.
+
+inputs:
+  base_ref:
+    description: 'Branch to fork from (default: main).'
+    required: false
+    default: 'main'
+  token:
+    description: >-
+      Token used to checkout the repo and create the branch. Must have
+      `contents: write` on the target repo.
+    required: false
+    default: ${{ github.token }}
+  branch_prefix:
+    description: 'Prefix for the agent branch (default: agent).'
+    required: false
+    default: 'agent'
+  issue_number:
+    description: >-
+      Issue number to derive the branch slug from. If omitted, the action
+      reads it from the `issue` event payload.
+    required: false
+    default: ''
+  issue_title:
+    description: >-
+      Issue title used to slug-ify the branch. If omitted, the action will
+      try to read it from the event payload, then from the GitHub API.
+    required: false
+    default: ''
+
+outputs:
+  branch:
+    description: 'The created branch name.'
+    value: ${{ steps.prepare.outputs.branch }}
+  issue_number:
+    description: 'The issue number we branched from.'
+    value: ${{ steps.prepare.outputs.issue_number }}
+  base_ref:
+    description: 'The base ref we forked from.'
+    value: ${{ steps.prepare.outputs.base_ref }}
+  issue_title:
+    description: 'The (sanitized) issue title used in the branch name.'
+    value: ${{ steps.prepare.outputs.issue_title }}
+
+runs:
+  using: 'composite'
+  steps:
+    # The reusable `agent-on-card` workflow copies the boilerplate's
+    # `.github/actions/*` into the workspace root BEFORE this action
+    # runs, so `kanban-sync` and `kanban-read-card` can resolve as
+    # `uses: ./.github/actions/X`. When this action then runs
+    # `actions/checkout@v4` against the consumer's repo, the checkout
+    # unconditionally deletes the workspace contents because the
+    # boilerplate copy did not leave a `.git/` directory that matches
+    # the consumer's fetch URL (see actions/checkout's
+    # `prepareExistingDirectory` in `git-directory-helper.ts` — the
+    # `remove = true` branch is taken when `.git/` is missing or the
+    # URL mismatches, and `clean: false` only suppresses the
+    # subsequent `git clean -ffdx`, not that initial deletion).
+    #
+    # That would wipe the boilerplate's actions, and the later
+    # `agent-runner` step would explode with "Can't find action.yml
+    # under ./.github/actions/agent-runner". Workaround: save the
+    # boilerplate's tree to /tmp before the checkout and restore it
+    # after. /tmp is shared across steps in the same job, so the
+    # backup survives. We also have to back up `packages/` and the
+    # root `package.json` / `package-lock.json` / `tsconfig.base.json`
+    # because the downstream `kanban-sync` and `kanban-read-card`
+    # steps (which run *after* the agent, e.g. "Move card to In
+    # Review") `npm ci && npm run build` against @boilerplate/kanban-cli
+    # and need those files to be present.
+    - name: Save boilerplate's tree to /tmp
+      shell: bash
+      run: |
+        set -euo pipefail
+        rm -rf /tmp/.boilerplate-backup
+        mkdir -p /tmp/.boilerplate-backup
+        for path in ./.github ./packages ./package.json ./package-lock.json ./tsconfig.base.json; do
+          if [ -e "${path}" ]; then
+            dest="/tmp/.boilerplate-backup/${path#./}"
+            mkdir -p "$(dirname "${dest}")"
+            cp -R "${path}" "${dest}"
+          fi
+        done
+
+    - name: Check out repository
+      uses: actions/checkout@v4
+      with:
+        token: ${{ inputs.token }}
+        fetch-depth: 1
+
+    - name: Restore boilerplate's tree from /tmp
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -d /tmp/.boilerplate-backup ]; then
+          # Restore top-level files first so directory copies below
+          # don't accidentally nest them.
+          for path in package.json package-lock.json tsconfig.base.json; do
+            if [ -f "/tmp/.boilerplate-backup/${path}" ]; then
+              cp "/tmp/.boilerplate-backup/${path}" "./${path}"
+            fi
+          done
+          # Then the directories. We use `cp -Rn` so we don't
+          # overwrite consumer-owned files (e.g. .github/workflows/agent.yml)
+          # but DO fill in the gaps the consumer doesn't have
+          # (e.g. .github/actions/*).
+          for path in .github packages; do
+            if [ -d "/tmp/.boilerplate-backup/${path}" ]; then
+              mkdir -p "./${path}"
+              cp -Rn "/tmp/.boilerplate-backup/${path}/." "./${path}/"
+            fi
+          done
+          rm -rf /tmp/.boilerplate-backup
+        fi
+
+    - name: Resolve issue context
+      id: resolve
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        INPUT_ISSUE_NUMBER: ${{ inputs.issue_number }}
+        INPUT_ISSUE_TITLE: ${{ inputs.issue_title }}
+        EVENT_NAME: ${{ github.event_name }}
+        EVENT_PAYLOAD_PATH: ${{ github.event_path }}
+      run: |
+        set -euo pipefail
+
+        # 1. Resolve issue number
+        issue_number=""
+        if [[ -n "${INPUT_ISSUE_NUMBER}" ]]; then
+          issue_number="${INPUT_ISSUE_NUMBER}"
+        elif [[ "${EVENT_NAME}" == "issues" ]]; then
+          issue_number="$(jq -r '.issue.number // empty' "${EVENT_PAYLOAD_PATH}")"
+        elif [[ "${EVENT_NAME}" == "issue_comment" ]]; then
+          issue_number="$(jq -r '.issue.number // empty' "${EVENT_PAYLOAD_PATH}")"
+        elif [[ "${EVENT_NAME}" == "pull_request" ]]; then
+          issue_number=""
+        elif [[ "${EVENT_NAME}" == "discussion" || "${EVENT_NAME}" == "discussion_comment" ]]; then
+          issue_number=""
+        fi
+
+        # 2. Resolve issue title (slug source)
+        issue_title="${INPUT_ISSUE_TITLE}"
+        if [[ -z "${issue_title}" && -n "${issue_number}" ]]; then
+          issue_title="$(gh issue view "${issue_number}" --json title -q .title)"
+        fi
+        if [[ -z "${issue_title}" ]]; then
+          # Fall back to a timestamped placeholder
+          issue_title="agent-task-$(date -u +%Y%m%d%H%M%S)"
+        fi
+
+        # 3. Slugify: lowercase, non-alnum -> '-', trim, max 50 chars
+        slug="$(printf '%s' "${issue_title}" \
+          | tr '[:upper:]' '[:lower:]' \
+          | sed -E 's/[^a-z0-9]+/-/g' \
+          | sed -E 's/^-+|-+$//g' \
+          | cut -c1-50)"
+
+        echo "issue_number=${issue_number}" >> "${GITHUB_OUTPUT}"
+        echo "issue_title=${issue_title}" >> "${GITHUB_OUTPUT}"
+        echo "slug=${slug}" >> "${GITHUB_OUTPUT}"
+
+    - name: Create branch
+      id: prepare
+      shell: bash
+      env:
+        BASE_REF: ${{ inputs.base_ref }}
+        BRANCH_PREFIX: ${{ inputs.branch_prefix }}
+        ISSUE_NUMBER: ${{ steps.resolve.outputs.issue_number }}
+        SLUG: ${{ steps.resolve.outputs.slug }}
+        TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        git fetch origin "${BASE_REF}" --depth=1
+        branch="${BRANCH_PREFIX}/issue-${ISSUE_NUMBER:-na}-${SLUG}"
+
+        # If a previous run for this same issue already pushed to
+        # `origin/${branch}`, reuse it as the base so the work from
+        # the previous run is preserved. Otherwise create a fresh
+        # branch from origin/${BASE_REF}. Without this check, every
+        # re-run would start from a clean main and the agent's
+        # previous commits (including any boilerplate state copied
+        # by the workflow) would be silently dropped — the agent
+        # then has to redo the setup, and the safety net needs
+        # `--force-with-lease` to push on top of the previous
+        # run's remote branch.
+        set +e
+        remote_ref="$(git ls-remote --heads origin "${branch}" 2>/dev/null | head -n1)"
+        set -e
+        if [[ -n "${remote_ref}" ]]; then
+          echo "Reusing existing remote branch ${branch} as the base for this run."
+          git fetch --depth=1 origin "${branch}"
+          git checkout -B "${branch}" "origin/${branch}"
+        else
+          echo "Creating new branch ${branch} from origin/${BASE_REF}."
+          git checkout -B "${branch}" "origin/${BASE_REF}"
+        fi
+
+        echo "branch=${branch}" >> "${GITHUB_OUTPUT}"
+        echo "base_ref=${BASE_REF}" >> "${GITHUB_OUTPUT}"
+        echo "issue_number=${ISSUE_NUMBER}" >> "${GITHUB_OUTPUT}"
+        echo "issue_title=${SLUG}" >> "${GITHUB_OUTPUT}"
